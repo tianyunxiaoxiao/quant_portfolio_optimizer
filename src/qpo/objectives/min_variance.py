@@ -5,28 +5,34 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import cvxpy as cp
-import numpy as np
 
 from qpo.objectives.base import Objective
+from qpo.risk.barra_risk import barra_variance_expression, clip_psd
 
 if TYPE_CHECKING:
     from qpo.data.loader import DataBundle
 
 
 class MinVarianceObjective(Objective):
-    """Minimize w^T Sigma w."""
+    """Minimize w^T Sigma w.
+
+    When the bundle carries a Barra structured risk model the variance is
+    written in factor form (cheap for large universes); otherwise the dense
+    covariance matrix is used.
+    """
 
     name = "min_variance"
 
     def build(self, data_bundle: DataBundle, w: cp.Variable) -> cp.Expression:
+        universe = data_bundle.universe
+
+        if data_bundle.barra_risk is not None:
+            return barra_variance_expression(data_bundle.barra_risk, universe, w)
+
         if data_bundle.covariance_matrix is None:
             raise ValueError("MinVarianceObjective requires covariance_matrix in DataBundle")
-        universe = data_bundle.universe
         cov = data_bundle.covariance_matrix.reindex(index=universe, columns=universe).fillna(0.0)
-        Sigma = cov.to_numpy()
-        eigvals, eigvecs = np.linalg.eigh(Sigma)
-        eigvals = np.maximum(eigvals, 1e-8)
-        Sigma_pd = eigvecs @ np.diag(eigvals) @ eigvecs.T
+        Sigma_pd = clip_psd(cov.to_numpy())
         return cp.quad_form(w, Sigma_pd)
 
     def sense(self) -> str:

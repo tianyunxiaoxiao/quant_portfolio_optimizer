@@ -24,7 +24,8 @@ Problems are modeled uniformly in [CVXPY](https://www.cvxpy.org/) (LP / QP / SOC
   - Turnover limit (linearized with auxiliary variables)
   - Annualized tracking-error limit (SOC constraint)
   - Index / custom stock pool weight limits
-- **Risk models**: sample, Ledoit-Wolf shrinkage (default), diagonal covariance with positive-definiteness correction
+  - Barra v2 constraints: industry neutrality, style neutrality (e.g. size), annualized volatility cap (risk budget)
+- **Risk models**: sample, Ledoit-Wolf shrinkage (default), diagonal covariance, Barra v2 structured factor model (`V = X F X' + D`, never materializes the dense n×n matrix)
 - **Backtest engine**: T+1 execution at `adj_vwap`, A-share 100-share lot rounding, sells-first execution, cash-constrained buy scaling, daily NAV recording
 - **Cost model**: commission with minimum, official time-varying stamp duty (0.1% → 0.05% on 2023-08-28) and transfer fee (0.002% → 0.001% on 2022-04-29), slippage in bps
 - **Metrics**: annual return / volatility, Sharpe, max drawdown, information ratio, tracking error, Calmar, Sortino, win rate, turnover, cost erosion
@@ -50,6 +51,7 @@ Requires Python >= 3.10.
 | Benchmark | Parquet long table | Columns `snapshot_date, asset_id, weight` per index code; weights normalized to 1 internally. |
 | Industry (optional) | Parquet long table | Columns `date, asset_id, industry_name`; point-in-time forward fill. |
 | Style (optional) | Parquet long table | Columns `date, asset_id, factor_name, value`. |
+| Barra v2 (optional) | Directory | `manifest.json` + `exposures/year=YYYY/month=MM/*.parquet` (columns `date, order_book_id,` 48 factor columns; RQData `XSHE/XSHG/XBEI` codes mapped to Wind `.SZ/.SH/.BJ` automatically) + factor returns parquet (`date` + factor columns). |
 
 ## Quick Start
 
@@ -78,8 +80,12 @@ Key options:
 - `--alpha-transform`: `none` | `rank` | `zscore` | `minmax` (recommended: `rank`)
 - `--bounds`: semicolon-separated `asset:(lo,hi)` entries, `*` supported
 - `--turnover-limit`, `--industry-constraint lo,hi`, `--style-constraint lo,hi`
-- `--covariance-method`: `ledoit_wolf` (default) | `sample` | `diagonal`
+- `--covariance-method`: `ledoit_wolf` (default) | `sample` | `diagonal` | `barra`
 - `--covariance-lookback`: lookback window in trading days (default 252)
+- `--barra-dir`: path to a Barra v2 directory; enables all Barra options below
+- `--barra-industry-neutral`, `--barra-neutral-styles "size,beta"`, `--barra-tolerance`: benchmark-relative neutrality constraints
+- `--max-volatility`: annualized portfolio volatility cap (uses the Barra factor-form variance when available)
+- `--barra-window` / `--barra-min-obs` / `--barra-exposure-lag`: risk-estimation window (240), minimum aligned observations (60), extra PIT lag (0)
 
 ## Library Usage
 
@@ -114,15 +120,36 @@ print(result)          # date, status, active assets, objective value
 print(result.weights)  # pd.Series indexed by asset_id, sums to 1
 ```
 
+With Barra constraints (industry neutral, size neutral, 30% volatility cap):
+
+```python
+from qpo.constraints.barra_exposure import BarraExposureConstraint
+from qpo.constraints.risk_budget import RiskBudgetConstraint
+from qpo.data.barra import BarraLoader
+
+barra = BarraLoader.from_directory("path/to/rqdata_barra_v2")
+loader = DataLoader(..., barra=barra)  # adds exposures + benchmark exposures + risk to each bundle
+
+optimizer = Optimizer(
+    objective=MaxAlphaObjective(transform="rank"),
+    constraints=[
+        BoundsConstraint(bounds={"*": (0.0, 0.05)}),
+        BarraExposureConstraint.industry_neutral(),
+        BarraExposureConstraint.neutral_styles(["size"]),
+        RiskBudgetConstraint(max_volatility=0.30),
+    ],
+)
+```
+
 ## Project Structure
 
 ```
 src/qpo/
 ├── core/          # Optimizer entry point, CVXPY problem builder, results, benchmark
 ├── objectives/    # MaxAlpha / MinVariance / MeanVariance / MinTrackingError
-├── constraints/   # Budget, bounds, industry, style, turnover, tracking error, index component
-├── data/          # Factor values, prices, calendar, benchmark loading
-├── risk/          # Covariance estimators (sample / Ledoit-Wolf / diagonal)
+├── constraints/   # Budget, bounds, industry, style, turnover, tracking error, index component, Barra exposure / risk budget
+├── data/          # Factor values, prices, calendar, benchmark, Barra v2 loading
+├── risk/          # Covariance estimators (sample / Ledoit-Wolf / diagonal) and Barra structured risk model
 ├── backtest/      # Engine, portfolio account, cost model, rebalance scheduler
 ├── metrics/       # Performance metrics
 └── cli/           # `qpo` command-line interface
@@ -131,7 +158,8 @@ src/qpo/
 ## Notes
 
 - Rebalance signals are computed on the close of day *t* and executed at day *t+1* `adj_vwap` (T+1 convention).
-- Covariance-based objectives on universes larger than ~1000 assets are slow with `ledoit_wolf` / `sample`; prefer `diagonal` or reduce the universe first.
+- Covariance-based objectives on universes larger than ~1000 assets are slow with `ledoit_wolf` / `sample`; prefer `diagonal` or the Barra factor form (`--covariance-method barra --barra-dir ...`), which scales to 5000+ assets.
+- Barra exposures are point-in-time: the day-*t* close snapshot is used for a *t+1* execution, so the default `--barra-exposure-lag 0` is already look-ahead safe.
 - Untradable assets on the execution date are skipped and held as cash until the next rebalance.
 
 ## License

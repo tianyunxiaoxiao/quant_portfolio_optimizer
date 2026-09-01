@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pandas as pd
@@ -13,6 +13,10 @@ from qpo.data.benchmark_loader import BenchmarkLoader
 from qpo.data.calendar import TradingCalendar
 from qpo.data.factor_values import FactorValues
 from qpo.data.prices import PriceLoader
+
+if TYPE_CHECKING:
+    from qpo.data.barra import BarraLoader
+    from qpo.risk.barra_risk import BarraRiskModelResult
 
 
 @dataclass
@@ -28,6 +32,10 @@ class DataBundle:
     style: pd.DataFrame | None = None  # index=asset_id, columns=style_factors
     covariance_matrix: pd.DataFrame | None = None  # index/columns=asset_id
     previous_weights: pd.Series | None = None  # index=asset_id
+    # Barra v2 data (None when no Barra directory is configured).
+    barra_exposures: pd.DataFrame | None = None  # index=asset_id, columns=48 factors
+    benchmark_exposures: pd.Series | None = None  # full-benchmark factor exposure
+    barra_risk: "BarraRiskModelResult | None" = None  # structured risk model
 
     def __post_init__(self) -> None:
         if not self.universe:
@@ -50,6 +58,9 @@ class DataLoader:
         industry_path: str | Path | None = None,
         style_path: str | Path | None = None,
         covariance_lookback: int = 252,
+        barra: "BarraLoader | None" = None,
+        barra_exposure_lag: int = 0,
+        barra_require_coverage: bool = True,
     ):
         self.factor_values = factor_values
         self.prices = prices
@@ -59,6 +70,9 @@ class DataLoader:
         self.industry_path = Path(industry_path) if industry_path else None
         self.style_path = Path(style_path) if style_path else None
         self.covariance_lookback = covariance_lookback
+        self.barra = barra
+        self.barra_exposure_lag = int(barra_exposure_lag)
+        self.barra_require_coverage = bool(barra_require_coverage)
         self._industry_df: pd.DataFrame | None = None
         self._style_df: pd.DataFrame | None = None
 
@@ -98,7 +112,34 @@ class DataLoader:
         universe = alpha.index.tolist()
         prices = prices.reindex(universe)
 
-        # 3. Benchmark weights.
+        # 3. Barra exposures (point-in-time snapshot; T-close data used for a
+        #    T+1 execution, so lag=0 is already look-ahead safe).
+        barra_exposures = None
+        benchmark_exposures = None
+        if self.barra is not None:
+            # Benchmark exposure must aggregate over the FULL membership, so
+            # exposures are fetched for the union of universe and benchmark.
+            bm_members: list[str] = []
+            if self.benchmark is not None:
+                bm_members = self.benchmark.get_weights(date).index.tolist()
+            wanted = list(dict.fromkeys(universe + bm_members))
+            snapshot = self.barra.get_exposures(
+                date, asset_ids=wanted, lag=self.barra_exposure_lag
+            )
+            if self.barra_require_coverage:
+                covered = snapshot.index
+                universe = [a for a in universe if a in covered]
+                if not universe:
+                    raise ValueError(f"No universe assets have Barra exposures at {date.date()}")
+                alpha = alpha.reindex(universe)
+                prices = prices.reindex(universe)
+                barra_exposures = snapshot.reindex(universe)
+            else:
+                barra_exposures = snapshot.reindex(universe).fillna(0.0)
+            if self.benchmark is not None:
+                benchmark_exposures = self._benchmark_exposure(snapshot, date)
+
+        # 4. Benchmark weights (universe-restricted; used by TE constraints).
         benchmark_weights = None
         if self.benchmark is not None:
             benchmark_weights = self.benchmark.get_weights(date, asset_ids=universe)
@@ -106,13 +147,13 @@ class DataLoader:
             if benchmark_weights.sum() > 0:
                 benchmark_weights = benchmark_weights / benchmark_weights.sum()
 
-        # 4. Industry mapping (point-in-time via asof).
+        # 5. Industry mapping (point-in-time via asof).
         industry = self._load_industry(date, universe)
 
-        # 5. Style exposures (point-in-time via asof).
+        # 6. Style exposures (point-in-time via asof).
         style = self._load_style(date, universe)
 
-        # 6. Covariance matrix placeholder; computed later by CovarianceEstimator.
+        # 7. Covariance matrix placeholder; computed later by CovarianceEstimator.
         covariance_matrix = None
 
         return DataBundle(
@@ -125,7 +166,28 @@ class DataLoader:
             style=style,
             covariance_matrix=covariance_matrix,
             previous_weights=previous_weights,
+            barra_exposures=barra_exposures,
+            benchmark_exposures=benchmark_exposures,
         )
+
+    def _benchmark_exposure(
+        self,
+        snapshot: pd.DataFrame,
+        date: pd.Timestamp,
+    ) -> pd.Series | None:
+        """Factor exposure of the full benchmark membership (weighted sum).
+
+        Members without a Barra exposure are dropped and the weights of the
+        covered members are re-normalized, so neutrality targets the real
+        index composition rather than the optimizer universe.
+        """
+        assert self.benchmark is not None  # caller checks
+        weights = self.benchmark.get_weights(date)
+        weights = weights[weights > 0]
+        covered = weights.index.intersection(snapshot.index)
+        if len(covered) == 0:
+            return None
+        return snapshot.loc[covered].mul(weights.loc[covered] / weights.loc[covered].sum(), axis=0).sum(axis=0)
 
     def _load_industry(self, date: pd.Timestamp, universe: list[str]) -> pd.Series | None:
         if self.industry_path is None:
@@ -157,9 +219,18 @@ class DataLoader:
         self,
         asset_ids: list[str],
         end_date: pd.Timestamp,
+        lookback: int | None = None,
     ) -> pd.DataFrame:
-        """Return daily returns over the lookback window ending at end_date."""
-        start_date = self.calendar.shift(end_date, -self.covariance_lookback)
+        """Return daily returns over the lookback window ending at end_date.
+
+        When the calendar has fewer days than the lookback, the window is
+        clamped to the first available trading day instead of raising.
+        """
+        lb = self.covariance_lookback if lookback is None else int(lookback)
+        try:
+            start_date = self.calendar.shift(end_date, -lb)
+        except ValueError:
+            start_date = self.calendar.dates[0]
         return self.prices.get_returns(asset_ids, start_date, end_date, field="adj_vwap")
 
     def get_benchmark_returns(

@@ -16,6 +16,7 @@ from qpo.core.optimizer import Optimizer
 from qpo.core.result import OptimizationResult
 from qpo.data.loader import DataLoader
 from qpo.metrics.performance import compute_metrics
+from qpo.risk.barra_risk import BarraRiskModel
 from qpo.risk.covariance import CovarianceEstimator
 
 
@@ -29,10 +30,14 @@ class BacktestConfig:
     initial_cash: float = 100_000_000.0
     execution_field: str = "adj_vwap"
     cost_config: CostConfig = field(default_factory=CostConfig)
-    covariance_method: str = "ledoit_wolf"
+    covariance_method: str = "ledoit_wolf"  # sample/ledoit_wolf/diagonal/barra
     covariance_lookback: int = 252
     max_volume_pct: float | None = None  # not implemented in MVP
     skip_untradable: bool = True
+    # Barra structured-risk estimation (used when covariance_method="barra"
+    # or when a RiskBudgetConstraint is configured).
+    barra_window: int = 240
+    barra_min_obs: int = 60
 
 
 class BacktestEngine:
@@ -48,8 +53,23 @@ class BacktestEngine:
         self.optimizer = optimizer
         self.config = config
         self.cost_model = CostModel(config.cost_config)
-        self.cov_estimator = CovarianceEstimator(
-            method=config.covariance_method,
+        self.cov_estimator = (
+            None
+            if config.covariance_method == "barra"
+            else CovarianceEstimator(method=config.covariance_method)
+        )
+        self.barra_model = (
+            BarraRiskModel(
+                data_loader.barra,
+                lambda ids, day: data_loader.get_covariance_returns(
+                    ids, day, lookback=config.barra_window
+                ),
+                window=config.barra_window,
+                min_factor_obs=config.barra_min_obs,
+                min_specific_obs=config.barra_min_obs,
+            )
+            if data_loader.barra is not None
+            else None
         )
         self.rebalancer = Rebalancer(
             calendar=data_loader.calendar,
@@ -93,7 +113,11 @@ class BacktestEngine:
 
             # If today is a rebalance date, compute target weights and schedule T+1 execution.
             if day in rebalance_dates:
-                trade_date = self.data_loader.calendar.next_trading_day(day)
+                try:
+                    trade_date = self.data_loader.calendar.next_trading_day(day)
+                except ValueError:
+                    # Rebalance on the final calendar day cannot be executed T+1.
+                    continue
                 if trade_date > self.config.end_date:
                     continue
 
@@ -105,15 +129,18 @@ class BacktestEngine:
 
                 if self._needs_covariance():
                     try:
-                        returns = self.data_loader.get_covariance_returns(
-                            bundle.universe,
-                            day,
-                        )
-                        bundle.covariance_matrix = self.cov_estimator.estimate(returns)
-                    except ValueError:
-                        bundle.covariance_matrix = None
+                        self._attach_risk(bundle, day)
+                    except ValueError as exc:
+                        self._record_skip(day, trade_date, f"risk estimation failed: {exc}")
+                        continue
 
-                result = self.optimizer.optimize(bundle)
+                try:
+                    result = self.optimizer.optimize(bundle)
+                except ValueError as exc:
+                    # A single infeasible/failed rebalance must not kill the
+                    # whole run: record it and keep the schedule going.
+                    self._record_skip(day, trade_date, f"optimization failed: {exc}")
+                    continue
                 if not result.is_optimal:
                     self._record_skip(day, trade_date, f"optimization failed: {result.status}")
                     continue
@@ -138,7 +165,59 @@ class BacktestEngine:
         obj_name = self.optimizer.objective.name
         if obj_name in {"min_variance", "mean_variance", "min_tracking_error"}:
             return True
+        return any(
+            c.name in {"tracking_error", "risk_budget"} for c in self.optimizer.constraints
+        )
+
+    def _needs_dense_covariance(self) -> bool:
+        """Dense covariance is required by components without a factor form."""
+        obj_name = self.optimizer.objective.name
+        if obj_name == "min_tracking_error":
+            return True
         return any(c.name == "tracking_error" for c in self.optimizer.constraints)
+
+    def _needs_structured_risk(self) -> bool:
+        """Barra structured risk is used when selected or when a risk budget
+        constraint is configured and a Barra directory is available."""
+        if self.barra_model is None:
+            return False
+        if self.config.covariance_method == "barra":
+            return True
+        return any(c.name == "risk_budget" for c in self.optimizer.constraints)
+
+    def _attach_risk(self, bundle, day: pd.Timestamp) -> None:
+        """Estimate and attach risk models for the current rebalance."""
+        if self._needs_structured_risk():
+            try:
+                bundle.barra_risk = self.barra_model.estimate(
+                    bundle.universe,
+                    day,
+                    lag=self.data_loader.barra_exposure_lag,
+                )
+            except ValueError as exc:
+                # With a dense estimator available we can degrade gracefully;
+                # otherwise re-raise so run() records an explicit skip reason
+                # instead of failing later inside an objective/constraint.
+                if self.cov_estimator is None:
+                    raise ValueError(
+                        f"Barra risk estimation failed and covariance_method="
+                        f'"{self.config.covariance_method}" has no dense fallback: {exc}'
+                    ) from exc
+                bundle.barra_risk = None
+
+        needs_dense = self._needs_dense_covariance() or (
+            bundle.barra_risk is None
+            and (
+                self.optimizer.objective.name in {"min_variance", "mean_variance", "min_tracking_error"}
+                or any(c.name == "risk_budget" for c in self.optimizer.constraints)
+            )
+        )
+        if needs_dense and self.cov_estimator is not None:
+            try:
+                returns = self.data_loader.get_covariance_returns(bundle.universe, day)
+                bundle.covariance_matrix = self.cov_estimator.estimate(returns)
+            except ValueError:
+                bundle.covariance_matrix = None
 
     def _execute_rebalance(
         self,

@@ -8,13 +8,19 @@ import cvxpy as cp
 import numpy as np
 
 from qpo.objectives.base import Objective
+from qpo.risk.barra_risk import barra_variance_expression, clip_psd
 
 if TYPE_CHECKING:
     from qpo.data.loader import DataBundle
 
 
 class MeanVarianceObjective(Objective):
-    """Maximize w^T alpha - lambda * w^T Sigma w."""
+    """Maximize w^T alpha - lambda * w^T Sigma w.
+
+    When the bundle carries a Barra structured risk model the variance is
+    written in factor form (cheap for large universes); otherwise the dense
+    covariance matrix is used.
+    """
 
     name = "mean_variance"
 
@@ -22,16 +28,17 @@ class MeanVarianceObjective(Objective):
         self.risk_aversion = risk_aversion
 
     def build(self, data_bundle: DataBundle, w: cp.Variable) -> cp.Expression:
-        if data_bundle.covariance_matrix is None:
-            raise ValueError("MeanVarianceObjective requires covariance_matrix in DataBundle")
         universe = data_bundle.universe
         alpha = data_bundle.alpha.reindex(universe).fillna(0.0).to_numpy()
 
+        if data_bundle.barra_risk is not None:
+            variance = barra_variance_expression(data_bundle.barra_risk, universe, w)
+            return w @ alpha - self.risk_aversion * variance
+
+        if data_bundle.covariance_matrix is None:
+            raise ValueError("MeanVarianceObjective requires covariance_matrix in DataBundle")
         cov = data_bundle.covariance_matrix.reindex(index=universe, columns=universe).fillna(0.0)
-        Sigma = cov.to_numpy()
-        eigvals, eigvecs = np.linalg.eigh(Sigma)
-        eigvals = np.maximum(eigvals, 1e-8)
-        Sigma_pd = eigvecs @ np.diag(eigvals) @ eigvecs.T
+        Sigma_pd = clip_psd(cov.to_numpy())
 
         return w @ alpha - self.risk_aversion * cp.quad_form(w, Sigma_pd)
 

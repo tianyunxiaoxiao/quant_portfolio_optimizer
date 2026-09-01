@@ -9,8 +9,10 @@ import typer
 
 from qpo.backtest.costs import CostConfig
 from qpo.backtest.engine import BacktestConfig, BacktestEngine
+from qpo.constraints.barra_exposure import BarraExposureConstraint
 from qpo.constraints.bounds import BoundsConstraint
 from qpo.constraints.industry import IndustryConstraint
+from qpo.constraints.risk_budget import RiskBudgetConstraint
 from qpo.constraints.style import StyleConstraint
 from qpo.constraints.turnover import TurnoverConstraint
 from qpo.core.optimizer import Optimizer
@@ -64,8 +66,16 @@ def optimize(
     initial_cash: Annotated[float, typer.Option(help="Initial cash")] = 100_000_000.0,
     commission_rate: Annotated[float, typer.Option(help="Commission rate")] = 0.0003,
     slippage_bps: Annotated[float, typer.Option(help="Slippage in basis points")] = 0.0,
-    covariance_method: Annotated[str, typer.Option(help="Covariance method: sample/ledoit_wolf/diagonal")] = "ledoit_wolf",
+    covariance_method: Annotated[str, typer.Option(help="Covariance method: sample/ledoit_wolf/diagonal/barra")] = "ledoit_wolf",
     covariance_lookback: Annotated[int, typer.Option(help="Covariance lookback days")] = 252,
+    barra_dir: Annotated[Optional[Path], typer.Option(help="Path to Barra v2 directory (manifest.json + exposures/ + factor returns)")] = None,
+    barra_exposure_lag: Annotated[int, typer.Option(help="Extra lag in trading days for Barra exposures (0 = T-close snapshot for T+1 execution)")] = 0,
+    barra_window: Annotated[int, typer.Option(help="Barra factor-covariance lookback days")] = 240,
+    barra_min_obs: Annotated[int, typer.Option(help="Minimum aligned observations for Barra risk estimation")] = 60,
+    barra_industry_neutral: Annotated[bool, typer.Option("--barra-industry-neutral/--no-barra-industry-neutral", help="Constrain all Barra industry exposures to benchmark-relative zero")] = False,
+    barra_neutral_styles: Annotated[Optional[str], typer.Option(help="Comma-separated Barra style factors to neutralize, e.g. 'size,beta'")] = None,
+    barra_tolerance: Annotated[float, typer.Option(help="Absolute tolerance for Barra neutrality constraints (exposure units)")] = 0.0,
+    max_volatility: Annotated[Optional[float], typer.Option(help="Annualized volatility cap (risk budget), e.g. 0.30")] = None,
     output: Annotated[Optional[Path], typer.Option(help="Output directory")] = None,
 ) -> None:
     """Run a factor-driven portfolio optimization backtest."""
@@ -75,12 +85,31 @@ def optimize(
     cal = TradingCalendar.from_parquet(calendar)
     price_loader = PriceLoader.from_parquet(prices, calendar=cal)
 
+    barra = None
+    if barra_dir is not None:
+        from qpo.data.barra import BarraLoader
+
+        barra = BarraLoader.from_directory(barra_dir)
+
+    uses_barra_constraints = barra_industry_neutral or barra_neutral_styles
+    if covariance_method == "barra" and barra is None:
+        raise typer.BadParameter('covariance-method "barra" requires --barra-dir')
+    if uses_barra_constraints and barra is None:
+        raise typer.BadParameter("--barra-dir is required for Barra neutrality constraints")
+    if uses_barra_constraints and benchmark is None:
+        raise typer.BadParameter("Barra neutrality is benchmark-relative: --benchmark is required")
+    if max_volatility is not None and barra is None and covariance_method != "barra":
+        # Allowed: the risk budget then falls back to the dense covariance path.
+        typer.echo("Note: --max-volatility without --barra-dir uses the dense covariance estimate")
+
     data_loader = DataLoader(
         factor_values=fv,
         prices=price_loader,
         calendar=cal,
         benchmark=benchmark,
         benchmark_path=benchmark_path,
+        barra=barra,
+        barra_exposure_lag=barra_exposure_lag,
     )
 
     # Objective.
@@ -107,6 +136,21 @@ def optimize(
         constraints.append(StyleConstraint(lower_limit=lo, upper_limit=hi, relative=bool(benchmark)))
     if turnover_limit is not None:
         constraints.append(TurnoverConstraint(upper_limit=turnover_limit))
+    if barra_industry_neutral:
+        constraints.append(
+            BarraExposureConstraint.industry_neutral(tolerance=barra_tolerance)
+        )
+    if barra_neutral_styles:
+        styles = [s.strip() for s in barra_neutral_styles.split(",") if s.strip()]
+        if not styles:
+            raise typer.BadParameter("--barra-neutral-styles got no factor names")
+        constraints.append(
+            BarraExposureConstraint.neutral_styles(styles, tolerance=barra_tolerance)
+        )
+    if max_volatility is not None:
+        if max_volatility <= 0:
+            raise typer.BadParameter("--max-volatility must be positive")
+        constraints.append(RiskBudgetConstraint(max_volatility=max_volatility))
 
     optimizer = Optimizer(objective=obj, constraints=constraints)
 
@@ -119,6 +163,8 @@ def optimize(
         cost_config=cost_config,
         covariance_method=covariance_method,
         covariance_lookback=covariance_lookback,
+        barra_window=barra_window,
+        barra_min_obs=barra_min_obs,
     )
 
     engine = BacktestEngine(data_loader, optimizer, config)

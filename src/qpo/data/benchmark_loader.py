@@ -74,9 +74,15 @@ class BenchmarkLoader:
 
         date = date.normalize()
         try:
-            # Use asof to handle monthly snapshot dates.
-            weights = self._index.loc[pd.IndexSlice[:date, :]].groupby(level="asset_id").tail(1)
-            weights = weights.reset_index(level="date", drop=True)["weight"]
+            # Point-in-time: take the single latest snapshot dated <= date.
+            # (A per-asset asof would keep members that the index has since
+            # removed, inflating the benchmark to the historical union.)
+            snap_dates = self._index.index.get_level_values("date")
+            eligible = snap_dates[snap_dates <= date]
+            if len(eligible) == 0:
+                return pd.Series(dtype=float) if asset_ids is None else pd.Series(0.0, index=asset_ids)
+            snap = eligible.max()
+            weights = self._index.xs(snap, level="date")["weight"]
         except KeyError:
             weights = pd.Series(dtype=float)
 
