@@ -23,11 +23,9 @@ class OptimizationResult:
     diagnostics: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        # Ensure weights sum to 1 and are non-negative within tolerance.
-        w = self.weights.fillna(0.0)
-        total = w.sum()
-        if total > 0:
-            w = w / total
+        w = pd.to_numeric(self.weights, errors="coerce").astype(float)
+        if not np.isfinite(w.to_numpy()).all():
+            raise ValueError("Optimization weights must be finite")
         self.weights = w
 
     @property

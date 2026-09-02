@@ -8,6 +8,7 @@ import cvxpy as cp
 
 from qpo.constraints.base import Constraint
 from qpo.risk.barra_risk import barra_variance_expression, clip_psd
+from qpo.risk.covariance import align_and_validate_covariance
 
 if TYPE_CHECKING:
     from qpo.core.problem import Problem
@@ -53,9 +54,9 @@ class RiskBudgetConstraint(Constraint):
             return barra_variance_expression(data_bundle.barra_risk, data_bundle.universe, w)
 
         if data_bundle.covariance_matrix is not None:
-            cov = data_bundle.covariance_matrix.reindex(
-                index=data_bundle.universe, columns=data_bundle.universe
-            ).fillna(0.0)
+            cov = align_and_validate_covariance(
+                data_bundle.covariance_matrix, data_bundle.universe
+            )
             sigma = clip_psd(cov.to_numpy())
             return cp.quad_form(w, sigma)
 

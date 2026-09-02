@@ -5,9 +5,10 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import cvxpy as cp
-import numpy as np
 
 from qpo.constraints.base import Constraint
+from qpo.risk.barra_risk import clip_psd
+from qpo.risk.covariance import align_and_validate_covariance
 
 if TYPE_CHECKING:
     from qpo.core.problem import Problem
@@ -38,16 +39,11 @@ class TrackingErrorConstraint(Constraint):
             raise ValueError("TrackingErrorConstraint requires benchmark_weights in DataBundle")
 
         universe = data_bundle.universe
-        cov = data_bundle.covariance_matrix.reindex(index=universe, columns=universe)
-        cov = cov.fillna(0.0)
-        Sigma = cov.to_numpy()
+        cov = align_and_validate_covariance(data_bundle.covariance_matrix, universe)
 
         bm = data_bundle.benchmark_weights.reindex(universe).fillna(0.0).to_numpy()
 
-        # Ensure Sigma is positive definite for numerical stability.
-        eigvals, eigvecs = np.linalg.eigh(Sigma)
-        eigvals = np.maximum(eigvals, 1e-8)
-        Sigma_pd = eigvecs @ np.diag(eigvals) @ eigvecs.T
+        Sigma_pd = clip_psd(cov.to_numpy())
 
         active_diff = w - bm
         te_sq = cp.quad_form(active_diff, Sigma_pd)

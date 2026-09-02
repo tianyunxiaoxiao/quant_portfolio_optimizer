@@ -99,7 +99,7 @@ class BarraExposureConstraint(Constraint):
             raise ValueError("BarraExposureConstraint needs at least one non-None limit")
 
         universe = data_bundle.universe
-        exposures = data_bundle.barra_exposures.reindex(universe).fillna(0.0)
+        exposures = data_bundle.barra_exposures.reindex(universe)
 
         factors = self.factors
         if factors is None:
@@ -111,8 +111,14 @@ class BarraExposureConstraint(Constraint):
         missing = [f for f in factors if f not in exposures.columns]
         if missing:
             raise ValueError(f"Barra exposures missing factors: {missing[:5]}")
+        selected = exposures[factors]
+        if selected.isna().any().any():
+            bad_assets = selected.index[selected.isna().any(axis=1)].tolist()
+            raise ValueError(f"Barra exposures missing for assets: {bad_assets[:10]}")
 
-        x = exposures[factors].to_numpy(dtype=float)
+        x = selected.to_numpy(dtype=float)
+        if not np.isfinite(x).all():
+            raise ValueError("Barra exposures contain non-finite values")
         portfolio_exposure = w @ x  # k-vector of affine expressions
 
         if self.relative:

@@ -9,6 +9,40 @@ import pandas as pd
 from sklearn.covariance import LedoitWolf
 
 
+def align_and_validate_covariance(
+    covariance: pd.DataFrame,
+    universe: list[str],
+    *,
+    name: str = "covariance_matrix",
+) -> pd.DataFrame:
+    """Return a finite covariance matrix covering every asset in ``universe``.
+
+    Missing risk must never be interpreted as zero risk.  Optimizers otherwise
+    concentrate in assets whose rows or columns were absent from the estimate.
+    """
+    if not isinstance(covariance, pd.DataFrame):
+        raise TypeError(f"{name} must be a pandas DataFrame")
+    if covariance.index.has_duplicates or covariance.columns.has_duplicates:
+        raise ValueError(f"{name} contains duplicate asset labels")
+
+    missing_rows = [asset for asset in universe if asset not in covariance.index]
+    missing_cols = [asset for asset in universe if asset not in covariance.columns]
+    if missing_rows or missing_cols:
+        missing = list(dict.fromkeys(missing_rows + missing_cols))
+        raise ValueError(f"{name} does not cover universe assets: {missing[:10]}")
+
+    aligned = covariance.reindex(index=universe, columns=universe)
+    aligned = aligned.apply(pd.to_numeric, errors="coerce")
+    values = aligned.to_numpy(dtype=float)
+    if not np.isfinite(values).all():
+        bad = np.argwhere(~np.isfinite(values))[0]
+        raise ValueError(
+            f"{name} contains a non-finite value at "
+            f"({universe[int(bad[0])]}, {universe[int(bad[1])]})"
+        )
+    return pd.DataFrame((values + values.T) / 2.0, index=universe, columns=universe)
+
+
 class CovarianceEstimator:
     """Estimate annualized covariance matrix from historical returns."""
 

@@ -58,7 +58,9 @@ class IndexComponentConstraint(Constraint):
 
         mask = np.array([asset in members for asset in universe], dtype=bool)
         if not mask.any():
-            return []
+            raise ValueError(
+                "IndexComponentConstraint has no members in the optimization universe"
+            )
 
         pool_weight = w[mask] @ np.ones(mask.sum())
         constraints: list[cp.Constraint] = []

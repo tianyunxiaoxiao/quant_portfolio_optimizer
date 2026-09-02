@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any
 
 import numpy as np
-import pandas as pd
 
 from qpo.constraints.base import Constraint
 from qpo.constraints.budget import BudgetConstraint
@@ -38,6 +38,7 @@ class Optimizer:
         data_bundle: DataBundle,
     ) -> OptimizationResult:
         """Solve for optimal portfolio weights for a single period."""
+        data_bundle = self._attach_benchmark(data_bundle)
         universe = data_bundle.universe
         n = len(universe)
 
@@ -47,22 +48,26 @@ class Optimizer:
         if not has_budget:
             constraints.insert(0, BudgetConstraint())
 
-        problem = Problem(n_assets=n)
+        active_constraints = list(constraints)
+        soft_constraints = [c for c in active_constraints if not c.hard]
+        dropped_soft: list[str] = []
 
-        # Build objective.
-        obj_expr = self.objective.build(data_bundle, problem.w)
-        problem.set_objective(self.objective.sense(), obj_expr)
+        while True:
+            problem = self._build_problem(data_bundle, n, active_constraints)
+            solve_info = problem.solve(
+                solver=self.solver, solver_options=self.solver_options
+            )
+            if solve_info["status"] in {"optimal", "optimal_inaccurate"}:
+                break
+            if (
+                solve_info["status"] in {"infeasible", "infeasible_inaccurate"}
+                and soft_constraints
+            ):
+                dropped = soft_constraints.pop(0)
+                active_constraints.remove(dropped)
+                dropped_soft.append(dropped.name)
+                continue
 
-        # Build user constraints.
-        for constraint in constraints:
-            built = constraint.build(data_bundle, problem.w, problem)
-            for c in built:
-                problem.add_constraint(constraint.name, c)
-
-        # Solve.
-        solve_info = problem.solve(solver=self.solver, solver_options=self.solver_options)
-
-        if solve_info["status"] not in {"optimal", "optimal_inaccurate"}:
             diag = solve_info.get("diagnostics", {})
             violations = solve_info.get("constraint_violations", {})
             raise ValueError(
@@ -72,13 +77,8 @@ class Optimizer:
             )
 
         weights = problem.get_weights(universe)
-        # Normalize to handle tiny numerical deviations.
-        weights = weights.clip(lower=0.0)
-        total = weights.sum()
-        if total > 0:
-            weights = weights / total
-        else:
-            weights = pd.Series(np.zeros(n), index=universe)
+        diagnostics = dict(solve_info["diagnostics"])
+        diagnostics["dropped_soft_constraints"] = dropped_soft
 
         return OptimizationResult(
             date=data_bundle.date,
@@ -88,8 +88,40 @@ class Optimizer:
             solve_time=solve_info["solve_time"],
             solver_name=solve_info["solver_name"],
             constraint_violations=solve_info["constraint_violations"],
-            diagnostics=solve_info["diagnostics"],
+            diagnostics=diagnostics,
         )
+
+    def _build_problem(
+        self,
+        data_bundle: DataBundle,
+        n_assets: int,
+        constraints: list[Constraint],
+    ) -> Problem:
+        problem = Problem(n_assets=n_assets)
+        obj_expr = self.objective.build(data_bundle, problem.w)
+        problem.set_objective(self.objective.sense(), obj_expr)
+        for constraint in constraints:
+            for built in constraint.build(data_bundle, problem.w, problem):
+                problem.add_constraint(constraint.name, built)
+        return problem
+
+    def _attach_benchmark(self, data_bundle: DataBundle) -> DataBundle:
+        if self.benchmark is None or data_bundle.benchmark_weights is not None:
+            return data_bundle
+
+        weights = self.benchmark.get_weights(
+            data_bundle.date, asset_ids=data_bundle.universe
+        ).reindex(data_bundle.universe)
+        values = weights.to_numpy(dtype=float)
+        if not np.isfinite(values).all():
+            raise ValueError("Benchmark returned missing or non-finite weights")
+        if (values < 0).any():
+            raise ValueError("Benchmark weights must be non-negative")
+        if not np.isclose(values.sum(), 1.0, atol=1e-6):
+            raise ValueError(
+                "Benchmark weights over the optimization universe must sum to 1"
+            )
+        return replace(data_bundle, benchmark_weights=weights.astype(float))
 
     def __repr__(self) -> str:  # pragma: no cover
         return (

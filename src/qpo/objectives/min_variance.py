@@ -8,6 +8,7 @@ import cvxpy as cp
 
 from qpo.objectives.base import Objective
 from qpo.risk.barra_risk import barra_variance_expression, clip_psd
+from qpo.risk.covariance import align_and_validate_covariance
 
 if TYPE_CHECKING:
     from qpo.data.loader import DataBundle
@@ -31,7 +32,7 @@ class MinVarianceObjective(Objective):
 
         if data_bundle.covariance_matrix is None:
             raise ValueError("MinVarianceObjective requires covariance_matrix in DataBundle")
-        cov = data_bundle.covariance_matrix.reindex(index=universe, columns=universe).fillna(0.0)
+        cov = align_and_validate_covariance(data_bundle.covariance_matrix, universe)
         Sigma_pd = clip_psd(cov.to_numpy())
         return cp.quad_form(w, Sigma_pd)
 

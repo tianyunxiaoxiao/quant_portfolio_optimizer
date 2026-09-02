@@ -132,11 +132,21 @@ def barra_variance_expression(
     """
     import cvxpy as cp
 
-    exposures = risk.exposures.reindex(universe).fillna(0.0)
+    missing_exposures = [asset for asset in universe if asset not in risk.exposures.index]
+    missing_specific = [asset for asset in universe if asset not in risk.specific_variance.index]
+    if missing_exposures or missing_specific:
+        missing = list(dict.fromkeys(missing_exposures + missing_specific))
+        raise ValueError(f"Barra risk does not cover universe assets: {missing[:10]}")
+
+    exposures = risk.exposures.reindex(universe)
     exposures = exposures[risk.factor_covariance.columns]
     x = exposures.to_numpy(dtype=float)
+    if not np.isfinite(x).all():
+        raise ValueError("Barra risk exposures contain non-finite values")
     f = clip_psd(risk.factor_covariance.to_numpy(dtype=float))
-    d = risk.specific_variance.reindex(universe).fillna(0.0).to_numpy(dtype=float)
+    d = risk.specific_variance.reindex(universe).to_numpy(dtype=float)
+    if not np.isfinite(d).all() or (d < 0).any():
+        raise ValueError("Barra specific variance must be finite and non-negative")
     e = x.T @ w
     return cp.quad_form(e, f) + cp.sum(cp.multiply(d, cp.square(w)))
 

@@ -47,17 +47,26 @@ class StyleConstraint(Constraint):
             raise ValueError("StyleConstraint requires style data in DataBundle")
 
         universe = data_bundle.universe
-        style_df = data_bundle.style.reindex(universe).fillna(0.0)
+        style_df = data_bundle.style.reindex(universe)
         styles = self.styles
         if styles is None:
             styles = [c for c in style_df.columns if c not in self.exclude]
+            if not styles:
+                raise ValueError("StyleConstraint found no style factors")
+        missing = [style for style in styles if style not in style_df.columns]
+        if missing:
+            raise ValueError(f"StyleConstraint factors not present: {missing[:10]}")
+        selected = style_df[styles]
+        if selected.isna().any().any():
+            bad_assets = selected.index[selected.isna().any(axis=1)].tolist()
+            raise ValueError(
+                f"StyleConstraint has missing exposures for assets: {bad_assets[:10]}"
+            )
 
         bm = data_bundle.benchmark_weights
         constraints: list[cp.Constraint] = []
 
         for style in styles:
-            if style not in style_df.columns:
-                continue
             exposure_vec = style_df[style].to_numpy()
             exposure = w @ exposure_vec
 

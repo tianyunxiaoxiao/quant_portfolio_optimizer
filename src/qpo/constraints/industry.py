@@ -51,14 +51,21 @@ class IndustryConstraint(Constraint):
         industries = self.industries
         if industries is None:
             industries = [i for i in industry.dropna().unique() if i not in self.exclude]
+            if not industries:
+                raise ValueError("IndustryConstraint found no classified industries")
+        else:
+            available = set(industry.dropna().unique())
+            missing = [name for name in industries if name not in available]
+            if missing:
+                raise ValueError(
+                    f"IndustryConstraint industries not present in universe: {missing[:10]}"
+                )
 
         bm = data_bundle.benchmark_weights
         constraints: list[cp.Constraint] = []
 
         for ind in industries:
             mask = (industry == ind).fillna(False).to_numpy()
-            if not mask.any():
-                continue
             ind_weight = w[mask] @ np.ones(mask.sum())
 
             if self.relative:

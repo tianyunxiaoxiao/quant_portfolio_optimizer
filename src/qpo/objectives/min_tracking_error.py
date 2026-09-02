@@ -5,9 +5,10 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import cvxpy as cp
-import numpy as np
 
 from qpo.objectives.base import Objective
+from qpo.risk.barra_risk import clip_psd
+from qpo.risk.covariance import align_and_validate_covariance
 
 if TYPE_CHECKING:
     from qpo.data.loader import DataBundle
@@ -25,11 +26,8 @@ class MinTrackingErrorObjective(Objective):
             raise ValueError("MinTrackingErrorObjective requires benchmark_weights in DataBundle")
 
         universe = data_bundle.universe
-        cov = data_bundle.covariance_matrix.reindex(index=universe, columns=universe).fillna(0.0)
-        Sigma = cov.to_numpy()
-        eigvals, eigvecs = np.linalg.eigh(Sigma)
-        eigvals = np.maximum(eigvals, 1e-8)
-        Sigma_pd = eigvecs @ np.diag(eigvals) @ eigvecs.T
+        cov = align_and_validate_covariance(data_bundle.covariance_matrix, universe)
+        Sigma_pd = clip_psd(cov.to_numpy())
 
         bm = data_bundle.benchmark_weights.reindex(universe).fillna(0.0).to_numpy()
         return cp.quad_form(w - bm, Sigma_pd)

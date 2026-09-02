@@ -48,7 +48,7 @@ class Problem:
         options = solver_options or {}
         try:
             result = problem.solve(solver=solver, **options)
-        except cp.SolverError as exc:
+        except (cp.SolverError, cp.DCPError) as exc:
             return {
                 "status": "solver_error",
                 "objective_value": None,
@@ -61,7 +61,9 @@ class Problem:
         status = problem.status
         violations = {}
         if status not in {"optimal", "optimal_inaccurate"}:
-            violations = self._diagnose_infeasibility()
+            violations = self._diagnose_infeasibility(
+                solver=solver, solver_options=options
+            )
 
         return {
             "status": status,
@@ -72,18 +74,40 @@ class Problem:
             "diagnostics": {"n_constraints": len(self._constraints)},
         }
 
-    def _diagnose_infeasibility(self) -> dict[str, float]:
-        """Check each named constraint individually to identify violators."""
+    def _diagnose_infeasibility(
+        self,
+        solver: str | None = None,
+        solver_options: dict[str, Any] | None = None,
+    ) -> dict[str, float]:
+        """Find a minimum-total-violation point and report residuals by name."""
+        penalties: list[cp.Expression] = []
+        for _, constraint in self._constraints:
+            if isinstance(constraint, cp.constraints.zero.Equality):
+                penalties.append(cp.norm1(constraint.expr))
+            elif isinstance(constraint, cp.constraints.nonpos.Inequality):
+                penalties.append(cp.sum(cp.pos(constraint.expr)))
+
+        if not penalties:
+            return {"no_diagnosable_constraints": np.inf}
+
+        relaxation = cp.Problem(cp.Minimize(cp.sum(cp.hstack(penalties))))
+        try:
+            relaxation.solve(solver=solver, **(solver_options or {}))
+        except (cp.SolverError, cp.DCPError):
+            return {"diagnostic_solver_failed": np.inf}
+
         violations: dict[str, float] = {}
-        w_val = self.w.value
-        if w_val is None:
+        if self.w.value is None:
             return {"no_solution": np.inf}
 
         for name, constraint in self._constraints:
             try:
-                residual = constraint.residual
-                if residual is not None and float(residual) > 1e-6:
-                    violations[name] = float(residual)
+                violation = constraint.violation()
+                if violation is None:
+                    continue
+                magnitude = float(np.max(np.asarray(violation, dtype=float)))
+                if magnitude > 1e-6:
+                    violations[name] = max(violations.get(name, 0.0), magnitude)
             except Exception:
                 continue
         return violations
