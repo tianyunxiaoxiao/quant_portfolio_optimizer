@@ -43,7 +43,17 @@ class Problem:
         self,
         solver: str | None = None,
         solver_options: dict[str, Any] | None = None,
+        diagnose: bool = True,
     ) -> dict[str, Any]:
+        """Solve the problem.
+
+        Args:
+            solver / solver_options: Passed through to cvxpy.
+            diagnose: When True (default) a non-optimal status triggers the
+                minimum-violation auxiliary problem to attribute blame by
+                constraint name. Callers that plan to retry after relaxing a
+                soft constraint pass False to skip that cost.
+        """
         problem = self.build()
         options = solver_options or {}
         try:
@@ -60,7 +70,7 @@ class Problem:
 
         status = problem.status
         violations = {}
-        if status not in {"optimal", "optimal_inaccurate"}:
+        if diagnose and status not in {"optimal", "optimal_inaccurate"}:
             violations = self._diagnose_infeasibility(
                 solver=solver, solver_options=options
             )

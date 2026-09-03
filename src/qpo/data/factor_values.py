@@ -4,6 +4,14 @@ The input format is compatible with the legacy qbt system:
 - rows are trade dates (DatetimeIndex)
 - columns are asset_id strings
 - values are numeric factor scores, NaN preserved
+
+The import contract mirrors qbt ``factors/values.py::_coerce_wide_matrix``:
+- index is converted to dates and normalized to calendar days (upstream
+  exports often carry datetime64[us] timestamps), then sorted ascending;
+- column names are ``str().strip()``-ed asset_ids, duplicates rejected;
+- values must be numeric-convertible per column — non-numeric columns are
+  rejected explicitly instead of being silently coerced to NaN;
+- Inf becomes NaN.
 """
 
 from __future__ import annotations
@@ -77,24 +85,56 @@ def inspect_factor_values(
         df = df.copy()
         df.index = parsed_index
 
-    if not df.index.is_monotonic_increasing:
-        raise ValueError("Factor value dates must be sorted in ascending order.")
+    # Normalize to calendar days (upstream exports commonly carry a
+    # datetime64[us] index whose time component is zero but not stripped;
+    # keeping it would break downstream get_scores(trade_date) lookups).
+    df = df.copy()
+    df.index = pd.DatetimeIndex(df.index).normalize()
 
+    # Duplicate dates are checked AFTER normalization so that two rows on the
+    # same day with different clock times still collide (they would silently
+    # become a duplicate index otherwise).
     if df.index.has_duplicates:
-        raise ValueError("Factor value index contains duplicate dates.")
+        dup = df.index[df.index.duplicated()].unique()[:3]
+        raise ValueError(
+            f"Factor value index contains duplicate dates: {[str(d) for d in dup]}"
+        )
 
-    # Columns must be non-empty unique strings.
-    if not all(isinstance(c, str) and c != "" for c in df.columns):
+    # Columns are stripped asset_id strings; the duplicate check runs after
+    # stripping so that "A" and "A " still collide.
+    columns = [str(c).strip() for c in df.columns]
+    if any(not c for c in columns):
         raise ValueError("Factor value columns must be non-empty strings.")
+    if len(set(columns)) != len(columns):
+        dup_assets = sorted({c for c in columns if columns.count(c) > 1})
+        raise ValueError(
+            f"Factor value columns contain duplicate asset_ids: {dup_assets[:5]}"
+        )
+    df.columns = columns
 
-    if df.columns.has_duplicates:
-        raise ValueError("Factor value columns contain duplicate asset_ids.")
+    # Values must be numeric. Numeric dtypes pass as-is; object columns pass
+    # only when every value is numeric-convertible (some export tools write
+    # numeric payloads as object). Anything else fails loudly instead of
+    # silently becoming NaN.
+    non_numeric = [
+        c for c in df.columns if not pd.api.types.is_numeric_dtype(df[c])
+    ]
+    bad_columns: list[str] = []
+    for c in non_numeric:
+        try:
+            pd.to_numeric(df[c])
+        except (TypeError, ValueError):
+            bad_columns.append(str(c))
+    if bad_columns:
+        raise ValueError(
+            f"Factor value columns cannot be converted to numeric: {bad_columns[:5]}"
+        )
 
-    # Values must be numeric convertible; Inf becomes NaN.
-    try:
-        numeric = df.apply(lambda s: pd.to_numeric(s, errors="coerce"))
-    except Exception as exc:  # pragma: no cover
-        raise ValueError(f"Factor values cannot be converted to numeric: {exc}") from exc
+    numeric = df.apply(lambda s: pd.to_numeric(s, errors="raise"))
+
+    # Deterministic ordering (dates ascending, columns ascending), matching
+    # the upstream qbt import contract; unsorted exports are accepted.
+    numeric = numeric.sort_index().sort_index(axis=1)
 
     numeric = numeric.replace([np.inf, -np.inf], np.nan)
 
@@ -122,7 +162,7 @@ def inspect_factor_values(
         "content_hash": content_hash,
         "direction_locked": direction is not None,
         "direction": direction if direction is not None else 1,
-        "normalized_frame": numeric.sort_index().sort_index(axis=1),
+        "normalized_frame": numeric,
     }
 
 

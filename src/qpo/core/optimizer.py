@@ -52,17 +52,40 @@ class Optimizer:
         soft_constraints = [c for c in active_constraints if not c.hard]
         dropped_soft: list[str] = []
 
+        # A soft constraint promises "do not fail the optimization because of
+        # me". That promise must also hold when its build() fails (missing
+        # data, empty index overlap, no previous weights, ...): probe-build
+        # each soft constraint once and drop the ones that cannot build,
+        # instead of letting the ValueError escape optimize(). Hard
+        # constraints keep raising as before.
+        if soft_constraints:
+            probe = Problem(n_assets=n)
+            for constraint in list(soft_constraints):
+                try:
+                    constraint.build(data_bundle, probe.w, probe)
+                except ValueError:
+                    active_constraints.remove(constraint)
+                    soft_constraints.remove(constraint)
+                    dropped_soft.append(constraint.name)
+
         while True:
             problem = self._build_problem(data_bundle, n, active_constraints)
             solve_info = problem.solve(
-                solver=self.solver, solver_options=self.solver_options
+                solver=self.solver,
+                solver_options=self.solver_options,
+                # While a soft-constraint retry may still follow, skip the
+                # (expensive) infeasibility diagnostics; they only matter
+                # for the final failure report.
+                diagnose=not soft_constraints,
             )
             if solve_info["status"] in {"optimal", "optimal_inaccurate"}:
                 break
-            if (
-                solve_info["status"] in {"infeasible", "infeasible_inaccurate"}
-                and soft_constraints
-            ):
+            if soft_constraints:
+                # Retry on ANY non-optimal status: solvers do not always
+                # return a clean infeasibility certificate (OSQP reports
+                # "user_limit" on iteration exhaustion, cvxpy wraps solver
+                # crashes as "solver_error"). Dropping the next soft
+                # constraint and re-solving is the recovery path.
                 dropped = soft_constraints.pop(0)
                 active_constraints.remove(dropped)
                 dropped_soft.append(dropped.name)

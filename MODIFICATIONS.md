@@ -83,3 +83,47 @@ Result: `22 passed`.
 
 The CSI 1000 daily-weight dataset, the standalone download/run scripts, and generated
 backtest artifacts are not part of the tracked modifications described above.
+
+## Additions 2026-09-02 (upstream factor adaptation + soft-constraint hardening)
+
+Baseline for this section: `6c1ca73 fix: harden optimizer constraints and risk validation`.
+
+10. Align the factor value import contract with the upstream qbt system
+    (`factors/values.py::_coerce_wide_matrix`). The index is converted to
+    dates, normalized to calendar days (upstream exports commonly carry
+    `datetime64[us]` timestamps whose time component would break
+    `get_scores(trade_date)` lookups) and sorted ascending — unsorted
+    exports are now accepted instead of rejected. Column names are
+    `str().strip()`-ed. Duplicate detection for both axes runs AFTER
+    normalization/stripping so same-day timestamps or `"A "`/`"A"` still
+    collide. Object-dtype columns must be fully numeric-convertible;
+    non-numeric columns raise an explicit error naming the offenders
+    instead of being silently coerced to NaN.
+11. Retry soft constraints on any non-optimal solver status. Solvers do not
+    always return a clean infeasibility certificate — OSQP reports
+    `user_limit` on iteration exhaustion at large scale and cvxpy wraps
+    solver crashes as `solver_error`. The retry loop now relaxes the next
+    `hard=False` constraint for those statuses too (previously they aborted
+    immediately, making soft constraints unusable with those solvers).
+12. Drop soft constraints whose `build()` fails. A soft constraint that
+    cannot build (empty index-component overlap, turnover without
+    `previous_weights` on the first rebalance) is removed and recorded in
+    `dropped_soft_constraints` instead of aborting `optimize()`. Hard
+    constraints keep raising as before. Retriable attempts skip the
+    minimum-violation diagnostics; only the final failing solve pays for
+    them (`Problem.solve` gained a `diagnose` flag).
+
+Verification: `PYTHONPATH=src pytest -q` → **37 passed** (22 previous + 5
+soft-constraint cases in `tests/test_soft_constraints.py` + 10 factor import
+cases in `tests/test_factor_values.py`). Real-data checks: the u5/u2 qbt
+export packages load unchanged (content hashes preserved); a deliberately
+dirty export (unsorted, timestamped index, padded column names, object
+column, Inf) round-trips through parquet; a 58-day u2 backtest with Barra
+industry/size neutrality + volatility budget runs end-to-end (+8.89% total
+return, TE 10.22%, 30.1 s / 9.4 GB peak); an engine-level soft-turnover
+backtest exercises the build-failure drop on the first rebalance and
+enforces the limit (0.6000008 vs 0.6 cap) on later ones.
+
+Solver note: OSQP at ~4700 assets does not converge within its default
+4000-iteration limit even on feasible problems — pass
+`solver_options={"max_iter": 200000}` or use the default CLARABEL.
