@@ -73,10 +73,17 @@ class BoundsConstraint(Constraint):
             if hi is not None:
                 uppers[idx] = hi
 
+        # Vectorized form: two indexed vector constraints instead of 2n scalar
+        # rows. The scalar form dominated CVXPY canonicalization time (~4s for
+        # a 5k universe). Lower bounds <= 0 are dropped because the weight
+        # variable is already declared nonneg in Problem.
         constraints: list[cp.Constraint] = []
-        for i in range(n):
-            if lowers[i] > -np.inf:
-                constraints.append(w[i] >= lowers[i])
-            if uppers[i] < np.inf:
-                constraints.append(w[i] <= uppers[i])
+        lo_mask = np.isfinite(lowers) & (lowers > 0.0)
+        if lo_mask.any():
+            lo_idx = np.flatnonzero(lo_mask)
+            constraints.append(w[lo_idx] >= lowers[lo_idx])
+        hi_mask = np.isfinite(uppers)
+        if hi_mask.any():
+            hi_idx = np.flatnonzero(hi_mask)
+            constraints.append(w[hi_idx] <= uppers[hi_idx])
         return constraints

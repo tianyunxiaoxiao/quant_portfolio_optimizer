@@ -18,6 +18,12 @@ from qpo.data.loader import DataLoader
 from qpo.metrics.performance import compute_metrics
 from qpo.risk.barra_risk import BarraRiskModel
 from qpo.risk.covariance import CovarianceEstimator
+from qpo.risk.expected_returns import (
+    MEAN_SOURCES,
+    expected_factor_returns,
+    factor_model_expected_returns,
+    historical_expected_returns,
+)
 
 
 @dataclass
@@ -38,6 +44,14 @@ class BacktestConfig:
     # or when a RiskBudgetConstraint is configured).
     barra_window: int = 240
     barra_min_obs: int = 60
+    # Mean side of MVO: source of expected returns when the objective is
+    # mean_variance with mean_source != "alpha".
+    #   alpha        -> factor scores (objective handles it, nothing attached)
+    #   historical   -> mean of past daily stock returns x 252
+    #   factor_model -> X @ (mean of past daily factor returns x 252)
+    mean_source: str = "alpha"
+    mean_window: int = 240
+    mean_min_obs: int = 60
 
 
 class BacktestEngine:
@@ -71,6 +85,12 @@ class BacktestEngine:
             if data_loader.barra is not None
             else None
         )
+        if config.mean_source not in MEAN_SOURCES:
+            raise ValueError(
+                f"mean_source must be one of {MEAN_SOURCES}, got {config.mean_source!r}"
+            )
+        if config.mean_source == "factor_model" and self.barra_model is None:
+            raise ValueError('mean_source "factor_model" requires Barra data (--barra-dir)')
         self.rebalancer = Rebalancer(
             calendar=data_loader.calendar,
             frequency=config.rebalance_frequency,
@@ -116,9 +136,18 @@ class BacktestEngine:
                 try:
                     trade_date = self.data_loader.calendar.next_trading_day(day)
                 except ValueError:
-                    # Rebalance on the final calendar day cannot be executed T+1.
+                    # §10.4 failure class 1: a rebalance on the final calendar
+                    # day cannot be executed T+1 — record the reason on the
+                    # day's NAV row instead of dropping the signal silently
+                    # (#33; §15.5 forbids silent skips).
+                    self._record_skip(
+                        day, day, "no next trading day: rebalance on the final calendar day"
+                    )
                     continue
                 if trade_date > self.config.end_date:
+                    # Window boundary, not a failure class: a signal whose
+                    # T+1 falls beyond end_date simply is not part of this
+                    # backtest (§10.4 lists only calendar exhaustion).
                     continue
 
                 try:
@@ -132,6 +161,13 @@ class BacktestEngine:
                         self._attach_risk(bundle, day)
                     except ValueError as exc:
                         self._record_skip(day, trade_date, f"risk estimation failed: {exc}")
+                        continue
+
+                if self._needs_expected_returns():
+                    try:
+                        self._attach_expected_returns(bundle, day)
+                    except ValueError as exc:
+                        self._record_skip(day, trade_date, f"expected returns failed: {exc}")
                         continue
 
                 try:
@@ -183,6 +219,10 @@ class BacktestEngine:
             return False
         if self.config.covariance_method == "barra":
             return True
+        if self.config.mean_source == "factor_model":
+            # mu = X f needs the point-in-time exposure snapshot that the
+            # Barra risk estimate already produces.
+            return True
         return any(c.name == "risk_budget" for c in self.optimizer.constraints)
 
     def _attach_risk(self, bundle, day: pd.Timestamp) -> None:
@@ -219,6 +259,54 @@ class BacktestEngine:
             except ValueError:
                 bundle.covariance_matrix = None
 
+    def _needs_expected_returns(self) -> bool:
+        """True when the mean_variance objective uses a non-alpha mean."""
+        return (
+            self.config.mean_source != "alpha"
+            and getattr(self.optimizer.objective, "mean_source", "alpha") != "alpha"
+        )
+
+    def _attach_expected_returns(self, bundle, day: pd.Timestamp) -> None:
+        """Attach annualized expected returns for the MVO mean side.
+
+        - ``historical``: mean of past daily stock returns x 252 over
+          ``mean_window`` (min ``mean_min_obs`` observations per asset).
+        - ``factor_model``: ``mu = X f`` with X the point-in-time exposure
+          snapshot already estimated by the Barra risk model and f the
+          annualized mean of the vendor's daily factor returns (mirrors the
+          reference ``expected_stock_returns_from_factors``).
+        """
+        source = self.config.mean_source
+        if source == "historical":
+            returns = self.data_loader.get_covariance_returns(
+                bundle.universe, day, lookback=self.config.mean_window
+            )
+            bundle.expected_returns = historical_expected_returns(
+                returns,
+                min_obs=self.config.mean_min_obs,
+                trading_days_per_year=252,  # iron rule S6: consistent x252
+            )
+            return
+
+        if source == "factor_model":
+            if bundle.barra_risk is None:
+                raise ValueError(
+                    'mean_source "factor_model" requires a Barra risk estimate '
+                    "for this rebalance (none attached)"
+                )
+            barra = self.data_loader.barra
+            factor_returns = barra.get_factor_returns(day, self.config.mean_window)
+            f = expected_factor_returns(
+                factor_returns,
+                min_obs=min(self.config.mean_min_obs, 20),
+            )
+            bundle.expected_returns = factor_model_expected_returns(
+                bundle.barra_risk.exposures, f
+            )
+            return
+
+        raise ValueError(f"Unknown mean_source: {source!r}")
+
     def _execute_rebalance(
         self,
         result: OptimizationResult,
@@ -233,7 +321,11 @@ class BacktestEngine:
         prices = self.data_loader.prices.get_prices(
             bundle.universe, trade_date, field=self.config.execution_field
         )
-        execution_prices = prices * (1 + self.config.cost_config.slippage_bps / 10_000)
+        # §10.3: slippage is realized in the execution price only — buys are
+        # marked up, sells marked down — and the cost model must not charge
+        # it again as a fee (#29).  With slippage_bps = 0 both prices equal
+        # the mid price and behaviour is bit-identical to before.
+        slip = self.config.cost_config.slippage_bps / 10_000
 
         total_mv = self.portfolio.market_value(prices)
         target_weights = result.weights.reindex(bundle.universe).fillna(0.0)
@@ -242,11 +334,13 @@ class BacktestEngine:
         # Build desired trades.
         trades = []
         for asset in bundle.universe:
-            price = execution_prices.get(asset)
-            if price is None or pd.isna(price):
+            mid = prices.get(asset)
+            if mid is None or pd.isna(mid):
                 continue
+            buy_price = mid * (1 + slip)
+            sell_price = mid * (1 - slip)
             target_value = target_values.get(asset, 0.0)
-            target_shares = int(np.floor(target_value / price / 100) * 100)
+            target_shares = int(np.floor(target_value / buy_price / 100) * 100)
             current_shares = self.portfolio.holdings.get(asset, 0)
             delta = target_shares - current_shares
             if delta != 0:
@@ -254,7 +348,29 @@ class BacktestEngine:
                     "asset_id": asset,
                     "direction": "buy" if delta > 0 else "sell",
                     "quantity": abs(delta),
-                    "price": price,
+                    "price": buy_price if delta > 0 else sell_price,
+                })
+
+        # §10.2: holdings that left the universe carry an implicit target
+        # weight of zero — sell them in full at the T+1 price so they stop
+        # accruing (and diluting) the account (#30).  Names without a price
+        # on the trade date (suspended) stay held for the next rebalance.
+        exit_assets = [
+            a for a in list(self.portfolio.holdings) if a not in target_weights.index
+        ]
+        if exit_assets:
+            exit_prices = self.data_loader.prices.get_prices(
+                exit_assets, trade_date, field=self.config.execution_field
+            )
+            for asset in exit_assets:
+                mid = exit_prices.get(asset)
+                if mid is None or pd.isna(mid):
+                    continue
+                trades.append({
+                    "asset_id": asset,
+                    "direction": "sell",
+                    "quantity": abs(self.portfolio.holdings[asset]),
+                    "price": mid * (1 - slip),
                 })
 
         # Execute sells first to free cash.
@@ -330,6 +446,18 @@ class BacktestEngine:
         })
 
     def _record_skip(self, reb_date: pd.Timestamp, trade_date: pd.Timestamp, reason: str) -> None:
+        """Mark the day's existing NAV row with the skip reason (#28).
+
+        ``_record_daily_nav(day)`` has already written exactly one row for
+        this trading day (§12: one row per day); appending a second row here
+        used to duplicate the date, inserting a spurious 0% return into
+        ``pct_change`` and polluting the day count downstream.  Annotate the
+        existing row instead; the fallback append only fires if no NAV row
+        exists yet (not reachable from the current run loop).
+        """
+        if self.daily_records and self.daily_records[-1].get("date") == reb_date:
+            self.daily_records[-1]["skip_reason"] = reason
+            return
         self.daily_records.append({
             "date": reb_date,
             "nav": self.portfolio.market_value(),

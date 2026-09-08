@@ -56,17 +56,23 @@ class Problem:
         """
         problem = self.build()
         options = solver_options or {}
+        auto = solver is None
+        if auto:
+            solver = self._auto_solver(problem)
         try:
             result = problem.solve(solver=solver, **options)
-        except (cp.SolverError, cp.DCPError) as exc:
-            return {
-                "status": "solver_error",
-                "objective_value": None,
-                "solve_time": None,
-                "solver_name": solver,
-                "constraint_violations": {},
-                "diagnostics": {"error": str(exc)},
-            }
+        except (cp.SolverError, cp.DCPError) as first_exc:
+            if auto and solver is not None:
+                # The auto-picked fast solver could not handle this exact
+                # formulation; fall back to cvxpy's default choice once
+                # instead of degrading the run.
+                try:
+                    result = problem.solve(**options)
+                    solver = None
+                except (cp.SolverError, cp.DCPError) as exc:
+                    return self._solver_error_info(solver, exc)
+            else:
+                return self._solver_error_info(solver, first_exc)
 
         status = problem.status
         violations = {}
@@ -83,6 +89,35 @@ class Problem:
             "constraint_violations": violations,
             "diagnostics": {"n_constraints": len(self._constraints)},
         }
+
+    @staticmethod
+    def _solver_error_info(solver: str | None, exc: Exception | None) -> dict[str, Any]:
+        return {
+            "status": "solver_error",
+            "objective_value": None,
+            "solve_time": None,
+            "solver_name": solver,
+            "constraint_violations": {},
+            "diagnostics": {"error": str(exc) if exc is not None else "unknown"},
+        }
+
+    def _auto_solver(self, problem: cp.Problem) -> str | None:
+        """Pick a fast solver for the problem class when the caller did not.
+
+        Pure LPs (affine objective + affine constraints, e.g. max_alpha with
+        linear constraints) go to HiGHS simplex, which is an order of
+        magnitude faster than conic solvers at thousands of variables.
+        Anything with curvature keeps cvxpy's default (CLARABEL here).
+        """
+        try:
+            affine = self._objective_expr is not None and self._objective_expr.is_affine()
+            if affine:
+                affine = all(c.expr.is_affine() for _, c in self._constraints)
+            if affine and "HIGHS" in cp.installed_solvers():
+                return "HIGHS"
+        except Exception:  # pragma: no cover - curvature probes are defensive
+            pass
+        return None
 
     def _diagnose_infeasibility(
         self,

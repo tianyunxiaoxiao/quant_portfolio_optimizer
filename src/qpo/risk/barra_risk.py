@@ -17,7 +17,7 @@ The two modelling rules from the reference implementation are followed:
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -156,8 +156,16 @@ class BarraRiskModel:
 
     Factor covariance comes from the vendor's daily factor returns; specific
     variance is estimated from the residual ``eps_t = r_t - X_t f_t`` using the
-    historical per-date exposures, streamed date by date so the full exposure
-    window is never materialized.
+    historical per-date exposures.
+
+    Performance design (2026-09-07 refactor): residuals are computed **per
+    monthly exposure partition, fully vectorized** (positional indexing into a
+    ``dates x assets`` grid + one row-wise ``einsum`` for ``X f``) instead of
+    streaming date by date through pandas, and stored in a persistent
+    ``date x asset`` cache on the model instance.  Residuals depend only on
+    (exposure partition, factor returns, stock returns) — not on the requested
+    universe — so consecutive rebalances reuse every month already computed
+    and only pay for the ~1 new month each.
     """
 
     def __init__(
@@ -179,6 +187,10 @@ class BarraRiskModel:
         self.specific_variance_floor = float(specific_variance_floor)
         self.psd_eigenvalue_floor = float(psd_eigenvalue_floor)
         self.trading_days_per_year = int(trading_days_per_year)
+        # Persistent residual cache (index=date, columns=asset_id, float64;
+        # NaN = no residual for that stock-day).  Shared across rebalances.
+        self._residual_cache: pd.DataFrame | None = None
+        self._computed_months: set[tuple[int, int]] = set()
 
     def estimate(
         self,
@@ -214,7 +226,7 @@ class BarraRiskModel:
 
         factor_covariance = self._factor_cov(factor_returns)
         specific_variance, specific_obs = self._specific_variance(
-            stock_returns, factor_returns, asset_ids
+            stock_returns, factor_returns, asset_ids, date
         )
         return BarraRiskModelResult(
             exposures=exposures,
@@ -245,35 +257,35 @@ class BarraRiskModel:
         stock_returns: pd.DataFrame,
         factor_returns: pd.DataFrame,
         asset_ids: list[str],
+        as_of: pd.Timestamp,
     ) -> tuple[pd.Series, pd.Series]:
-        """Stream residuals ``eps_t = r_t - X_t f_t`` and accumulate variance."""
-        n = len(asset_ids)
-        count = np.zeros(n)
-        ssum = np.zeros(n)
-        ssum_sq = np.zeros(n)
+        """Accumulate residual variance ``eps_t = r_t - X_t f_t`` from cache.
 
-        factor_names = factor_returns.columns
+        ``stock_returns`` is already aligned to factor-return dates; months
+        missing from the persistent residual cache are computed vectorized,
+        then the cache is sliced to ``(dates, asset_ids)`` and reduced with
+        the same count/sum/sum-of-squares formulas as before.
+        """
+        self._ensure_residuals(stock_returns, factor_returns, as_of)
+        cache = self._residual_cache
+        assert cache is not None  # _ensure_residuals always populates it
 
-        panels: Iterator[tuple[pd.Timestamp, pd.DataFrame]] = (
-            self.barra_loader.iter_exposure_panels(stock_returns.index, asset_ids)
+        # Canonical C layout before reducing: pandas reindex().to_numpy()
+        # inherits the block manager's layout (C or F depending on the
+        # concat history of the cache), and numpy's sum(axis=0) associates
+        # differently per layout — value-identical caches would otherwise
+        # yield ULP-level different variances (#31). ascontiguousarray is a
+        # no-op when already C-contiguous.
+        residuals = np.ascontiguousarray(
+            cache.reindex(index=stock_returns.index, columns=list(asset_ids)).to_numpy(
+                dtype=float
+            )
         )
-        for date, panel in panels:
-            if date not in factor_returns.index:
-                continue
-            f = factor_returns.loc[date].to_numpy(dtype=float)
-            r = stock_returns.loc[date]
-            # Panels are reindexed to asset_ids; assets without exposures (or
-            # without a return that day) yield NaN residuals, excluded below.
-            if panel.empty:
-                continue
-            x = panel[factor_names].to_numpy(dtype=float)
-            eps = r.reindex(panel.index).to_numpy(dtype=float) - x @ f
-            eps = eps.astype(float)
-            valid = ~np.isnan(eps)
-            count += valid
-            clean = np.where(valid, eps, 0.0)
-            ssum += clean
-            ssum_sq += clean**2
+        valid = ~np.isnan(residuals)
+        count = valid.sum(axis=0).astype(float)
+        clean = np.where(valid, residuals, 0.0)
+        ssum = clean.sum(axis=0)
+        ssum_sq = np.square(clean).sum(axis=0)
 
         with np.errstate(invalid="ignore", divide="ignore"):
             variance = np.where(
@@ -294,3 +306,94 @@ class BarraRiskModel:
         median_var = float(var_series[enough].median())
         var_series = var_series.where(enough, median_var)
         return var_series, obs_series
+
+    # ------------------------------------------------------- residual cache
+
+    def _ensure_residuals(
+        self,
+        stock_returns: pd.DataFrame,
+        factor_returns: pd.DataFrame,
+        as_of: pd.Timestamp,
+    ) -> None:
+        """Compute and cache residuals for every aligned month not yet seen."""
+        dates = stock_returns.index
+        month_keys = dates.year * 100 + dates.month
+        for key in np.unique(month_keys):
+            year, month = divmod(int(key), 100)
+            if (year, month) in self._computed_months:
+                continue
+            month_dates = dates[month_keys == key]
+            self._compute_month_residuals(
+                year, month, month_dates, stock_returns, factor_returns, as_of
+            )
+            self._computed_months.add((year, month))
+
+    def _compute_month_residuals(
+        self,
+        year: int,
+        month: int,
+        month_dates: pd.DatetimeIndex,
+        stock_returns: pd.DataFrame,
+        factor_returns: pd.DataFrame,
+        as_of: pd.Timestamp,
+    ) -> None:
+        """Vectorized residual computation for one monthly exposure partition.
+
+        All exposure rows of the partition dated in ``month_dates`` are mapped
+        to positional ``(date, asset)`` codes; ``X f`` for every row is one
+        row-wise ``einsum``; residuals are scattered into a dense
+        ``month_dates x month_assets`` float64 grid (NaN = no exposure and/or
+        no return, matching the old per-date NaN semantics) and merged into
+        the persistent cache.
+        """
+        factor_names = list(factor_returns.columns)
+        df = self.barra_loader._load_month(year, month)
+        date_codes = month_dates.get_indexer(df["date"].to_numpy())
+        rows = np.flatnonzero(date_codes >= 0)
+
+        if rows.size == 0:
+            month_eps = pd.DataFrame(index=month_dates, dtype=float)
+        else:
+            date_codes = date_codes[rows]
+            sub = df.iloc[rows]
+            missing = [c for c in factor_names if c not in sub.columns]
+            if missing:
+                raise ValueError(
+                    f"Barra exposure partition {year}-{month:02d} is missing "
+                    f"factor-return columns: {missing[:5]}"
+                )
+            month_assets = pd.Index(np.unique(sub["asset_id"].to_numpy()))
+            asset_codes = month_assets.get_indexer(sub["asset_id"].to_numpy())
+
+            x = sub[factor_names].to_numpy(dtype=np.float64)
+            f = factor_returns.loc[month_dates, factor_names].to_numpy(dtype=np.float64)
+            fit = np.einsum("rk,rk->r", x, f[date_codes], optimize=True)
+
+            # Stock returns for the month's full asset set.  ``stock_returns``
+            # only covers the current universe; fetch the remainder from the
+            # same price panel (cheap O(1) slices after the PriceLoader refactor).
+            # np.array (not to_numpy) guarantees a writable copy even under
+            # pandas copy-on-write, since extra-asset columns are filled below.
+            r_grid = np.array(
+                stock_returns.reindex(index=month_dates, columns=month_assets),
+                dtype=np.float64,
+            )
+            extra = month_assets[~month_assets.isin(stock_returns.columns)]
+            if len(extra):
+                extra_returns = self.returns_getter(list(extra), as_of)
+                pos = month_assets.get_indexer(extra)
+                r_grid[:, pos] = extra_returns.reindex(
+                    index=month_dates, columns=list(extra)
+                ).to_numpy(dtype=np.float64)
+
+            eps_rows = r_grid[date_codes, asset_codes] - fit
+            grid = np.full((len(month_dates), len(month_assets)), np.nan)
+            grid[date_codes, asset_codes] = eps_rows
+            month_eps = pd.DataFrame(grid, index=month_dates, columns=month_assets)
+
+        if self._residual_cache is None:
+            self._residual_cache = month_eps
+        else:
+            self._residual_cache = pd.concat(
+                [self._residual_cache, month_eps], axis=0
+            ).sort_index()

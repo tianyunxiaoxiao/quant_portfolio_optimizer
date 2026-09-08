@@ -57,7 +57,10 @@ class CostModel:
             stamp = amount * self._stamp_duty(trade_date)
 
         transfer = amount * self._transfer_fee(trade_date)
-        slippage = amount * (self.config.slippage_bps / 10_000)
+        # Slippage is realized inside the execution price (the engine marks
+        # buys up and sells down); charging it here as a fee as well would
+        # double-count it (#29).  The row is kept for schema stability.
+        slippage = 0.0
 
         total_cost = commission + stamp + transfer + slippage
         return {
@@ -73,6 +76,7 @@ class CostModel:
             "total_cost": total_cost,
         }
 
-    def apply_slippage(self, price: float) -> float:
-        """Apply one-sided slippage to execution price."""
-        return price * (1 + self.config.slippage_bps / 10_000)
+    def apply_slippage(self, price: float, direction: Literal["buy", "sell"] = "buy") -> float:
+        """Directional slippage on the execution price: buys up, sells down."""
+        slip = self.config.slippage_bps / 10_000
+        return price * (1 + slip) if direction == "buy" else price * (1 - slip)

@@ -26,9 +26,12 @@ Problems are modeled uniformly in [CVXPY](https://www.cvxpy.org/) (LP / QP / SOC
   - Index / custom stock pool weight limits
   - Barra v2 constraints: industry neutrality, style neutrality (e.g. size), annualized volatility cap (risk budget)
 - **Risk models**: sample, Ledoit-Wolf shrinkage (default), diagonal covariance, Barra v2 structured factor model (`V = X F X' + D`, never materializes the dense n×n matrix)
-- **Backtest engine**: T+1 execution at `adj_vwap`, A-share 100-share lot rounding, sells-first execution, cash-constrained buy scaling, daily NAV recording
-- **Cost model**: commission with minimum, official time-varying stamp duty (0.1% → 0.05% on 2023-08-28) and transfer fee (0.002% → 0.001% on 2022-04-29), slippage in bps
+- **Expected returns (MVO mean side)**: `alpha` (factor scores, default), `historical` (mean past daily stock returns × 252), `factor_model` (`mu = X · f̄` from the vendor's daily Barra factor returns) — selected via `mean_source`
+- **Backtest engine**: T+1 execution at `adj_vwap`, A-share 100-share lot rounding, sells-first execution, cash-constrained buy scaling, daily NAV recording, full liquidation of holdings that exit the universe, skipped rebalances annotated with a reason on the day's record
+- **Cost model**: commission with minimum, official time-varying stamp duty (0.1% → 0.05% on 2023-08-28) and transfer fee (0.002% → 0.001% on 2022-04-29), directional slippage in bps (buys marked up, sells marked down — charged once, inside the execution price)
 - **Metrics**: annual return / volatility, Sharpe, max drawdown, information ratio, tracking error, Calmar, Sortino, win rate, turnover, cost erosion
+- **qbt bridge**: convert `weight_records` to the upstream qbt Backtester's direct-target-weights format and re-run the same schedule under qbt's own cost model and metrics (qbt imported lazily — no hard dependency)
+- **Determinism**: identical inputs produce bit-identical NAV and weights, in-process and across processes (CLI ≡ library)
 - **CLI**: `qpo optimize` with parquet outputs (daily records, trade records, weight records)
 
 ## Installation
@@ -149,8 +152,9 @@ src/qpo/
 ├── objectives/    # MaxAlpha / MinVariance / MeanVariance / MinTrackingError
 ├── constraints/   # Budget, bounds, industry, style, turnover, tracking error, index component, Barra exposure / risk budget
 ├── data/          # Factor values, prices, calendar, benchmark, Barra v2 loading
-├── risk/          # Covariance estimators (sample / Ledoit-Wolf / diagonal) and Barra structured risk model
-├── backtest/      # Engine, portfolio account, cost model, rebalance scheduler
+├── risk/          # Covariance estimators (sample / Ledoit-Wolf / diagonal), Barra structured risk model, expected returns
+├── backtest/      # Engine, portfolio account, cost model, rebalance scheduler (true period anchors)
+├── bridge/        # qbt Backtester bridge (direct target weights)
 ├── metrics/       # Performance metrics
 └── cli/           # `qpo` command-line interface
 ```
@@ -161,6 +165,7 @@ src/qpo/
 - Covariance-based objectives on universes larger than ~1000 assets are slow with `ledoit_wolf` / `sample`; prefer `diagonal` or the Barra factor form (`--covariance-method barra --barra-dir ...`), which scales to 5000+ assets.
 - Barra exposures are point-in-time: the day-*t* close snapshot is used for a *t+1* execution, so the default `--barra-exposure-lag 0` is already look-ahead safe.
 - Untradable assets on the execution date are skipped and held as cash until the next rebalance.
+- The qbt bridge carries no hardcoded paths: set `QPO_QBT_ROOT` (qbt checkout) and `QPO_WAREHOUSE` (market data warehouse) or pass `qbt_root=` / `warehouse_dir=` explicitly to `run_qbt_backtest`.
 
 ## License
 

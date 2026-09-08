@@ -76,6 +76,11 @@ def optimize(
     barra_neutral_styles: Annotated[Optional[str], typer.Option(help="Comma-separated Barra style factors to neutralize, e.g. 'size,beta'")] = None,
     barra_tolerance: Annotated[float, typer.Option(help="Absolute tolerance for Barra neutrality constraints (exposure units)")] = 0.0,
     max_volatility: Annotated[Optional[float], typer.Option(help="Annualized volatility cap (risk budget), e.g. 0.30")] = None,
+    risk_aversion: Annotated[float, typer.Option(help="Mean-variance risk aversion lambda")] = 1.0,
+    mean_source: Annotated[str, typer.Option(help="MVO mean: alpha/historical/factor_model")] = "alpha",
+    mean_fallback: Annotated[str, typer.Option(help="Fallback for assets without expected-return observations: median/zero")] = "median",
+    mean_window: Annotated[int, typer.Option(help="Expected-return lookback days (historical/factor_model)")] = 240,
+    mean_min_obs: Annotated[int, typer.Option(help="Minimum observations per asset for historical expected returns")] = 60,
     output: Annotated[Optional[Path], typer.Option(help="Output directory")] = None,
 ) -> None:
     """Run a factor-driven portfolio optimization backtest."""
@@ -90,6 +95,18 @@ def optimize(
         from qpo.data.barra import BarraLoader
 
         barra = BarraLoader.from_directory(barra_dir)
+
+    from qpo.risk.expected_returns import MEAN_SOURCES
+
+    if mean_source not in MEAN_SOURCES:
+        raise typer.BadParameter(f"--mean-source must be one of {MEAN_SOURCES}")
+    if mean_source != "alpha":
+        if objective != "mean_variance":
+            raise typer.BadParameter(
+                f'--mean-source "{mean_source}" only applies to --objective mean_variance'
+            )
+        if mean_source == "factor_model" and barra is None:
+            raise typer.BadParameter('--mean-source "factor_model" requires --barra-dir')
 
     uses_barra_constraints = barra_industry_neutral or barra_neutral_styles
     if covariance_method == "barra" and barra is None:
@@ -118,7 +135,11 @@ def optimize(
     elif objective == "min_variance":
         obj = MinVarianceObjective()
     elif objective == "mean_variance":
-        obj = MeanVarianceObjective()
+        obj = MeanVarianceObjective(
+            risk_aversion=risk_aversion,
+            mean_source=mean_source,
+            mean_fallback=mean_fallback,
+        )
     elif objective == "min_tracking_error":
         obj = MinTrackingErrorObjective()
     else:
@@ -165,6 +186,9 @@ def optimize(
         covariance_lookback=covariance_lookback,
         barra_window=barra_window,
         barra_min_obs=barra_min_obs,
+        mean_source=mean_source,
+        mean_window=mean_window,
+        mean_min_obs=mean_min_obs,
     )
 
     engine = BacktestEngine(data_loader, optimizer, config)

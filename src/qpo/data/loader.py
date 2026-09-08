@@ -32,6 +32,9 @@ class DataBundle:
     style: pd.DataFrame | None = None  # index=asset_id, columns=style_factors
     covariance_matrix: pd.DataFrame | None = None  # index/columns=asset_id
     previous_weights: pd.Series | None = None  # index=asset_id
+    # Annualized expected returns (index=asset_id) for the mean side of MVO;
+    # attached by the engine when the objective's mean_source is not "alpha".
+    expected_returns: pd.Series | None = None
     # Barra v2 data (None when no Barra directory is configured).
     barra_exposures: pd.DataFrame | None = None  # index=asset_id, columns=48 factors
     benchmark_exposures: pd.Series | None = None  # full-benchmark factor exposure
